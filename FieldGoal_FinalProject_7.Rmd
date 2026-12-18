@@ -1,0 +1,953 @@
+---
+title: "Predicting NFL Field Goal Success"
+subtitle: "PSTAT 131 Final Project"
+author: "Sam Zubas"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    code_folding: show
+    theme: cosmo
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.align = "center", fig.width = 8, fig.height = 5)
+```
+
+```{r packages}
+library(tidyverse)
+library(tidymodels)
+library(nflreadr)
+library(corrplot)
+library(knitr)
+library(rpart.plot)
+
+set.seed(1311)
+```
+
+# Introduction
+
+As a huge NFL fan, I always find myself getting sucked into the statistics of various metrics when it comes to the NFL. Now, as a statistics student, I always try to find some way to incorporate football into my statistics. Hence, I decided to go with this route. I was inspired by one of the example projects by Luke Fields, which discussed whether a team will convert on a 4th down or not. I wanted to extend on this and look towards whether they weren’t going to attempt the 4th down and rather go for a field goal, would they make it or not? The goal of this project is to build a classification model that predicts whether a field goal attempt will be made or missed, and, more importantly, gives a well-calibrated probability that it will be made.
+
+For more context on field goals, if you are not a football fanatic, pretty much when a team is on offense, they have four downs ('attempts’) to get the ball 10 yards down the field to get back to a first down. When a drive is stalled to get to the final attempt/4th down, there are three main ways to go about this. Most commonly is to punt the ball away, next is kicking a field goal to get 3 points, or finally is attempting a play to get the first down conversion. In this project, we are only worried about the field goal attempts. These usually happen when a team is close enough to the endzone and is satisfied with just taking 3 points. This kick must pass between the uprights, which are at the back of the endzone, and the kick distance is calculated by the distance to the endzone plus 17 yards. These 17 yards come from the distance of the endzone ot the uprights and the yards the kicker goes back to kick it. A missed field goal can be costly for a team since the opponents will take over from where the missed kick happened, and you get no points from it. This is a common high-stakes situation in the NFL, especially in crunch time at the end of games, which is why I want to make this model and hopefully create something to aid in the decision-making for an NFL team (theoretically).  
+
+In this project, there are some terms I need to classify that will be used throughout. These terms are that a made field goal has the response “Yes”, and if it's missed/blocked has the response “No”.  On top of that, we will use plenty of predictor variables to predict this outcome, which include: kick distance, weather (temperature and wind), whether a stadium has a roof or not, playing surface, game situation (quarter, time remaining, score), and how accurate the kicker was in his previous season. 
+
+## Data Source
+
+I will be using NFL play-by-play data from the 2015 - 2025 seasons and will fit multiple machine learning models (also loaded the 2014 season, but just for kickers' previous-season average). The data comes from the **nflverse** project, an open-source collection of R packages that provides cleaned NFL data. I used the `nflreadr` package to download the play-by-play data, which is built by the `nflfastR` package. This package has NFL data starting from 1999, with over 370 different variables to look at. 
+
+## Citation
+
+Ho, T., & Carl, S. (2026). nflreadr: Download 'nflverse' data (Version 1.5.1) [R package]. https://CRAN.R-project.org/package=nflreadr
+
+Carl, S., & Baldwin, B. (2026). nflfastR: Functions to efficiently access NFL play by play data (Version 5.2.0) [R package]. https://CRAN.R-project.org/package=nflfastR
+
+https://nflreadr.nflverse.com
+
+
+# Loading and Cleaning the Data
+
+## Loading the raw play-by-play data
+
+Now let’s get started. 
+
+First, we load the raw play-by-play data, which originally is over a million plays. I will specifically load only the years 2014-2025, which is still at about 580,000 plays. To shave this down even more and to make it useful for my question, I filter the plays to only field goal attempt plays and select the 16 variables I want to keep. I save this to a local file so every knit after reads the small file instead. Using the eval = FALSE and making the data into a csv file makes this possible.
+
+
+```{r load-data, eval = FALSE}
+
+pbp <- load_pbp(2014:2025)
+
+fg_raw <- pbp |>
+  filter(play_type == "field_goal") |>
+  select(season, season_type, week, game_id, kicker_player_id, kicker_player_name,
+         kick_distance, field_goal_result, qtr, game_seconds_remaining,
+         score_differential, roof, surface, temp, wind, weather)
+
+dir.create("data")
+write_csv(fg_raw, "data/fg_raw.csv")
+```
+
+The new dimensions of the data set I will be using is 12,787 observations with 16 variables. But some cleaning is still needed to be done. 
+
+```{r read-data}
+fg_raw <- read_csv("data/fg_raw.csv")
+dim(fg_raw)
+```
+
+```{r outcome-values}
+fg_raw |> count(field_goal_result)
+```
+
+The `field_goal_result` variable has three values: *made*, *missed*, and *blocked*. A blocked kick does not score, so for this project it counts as a miss. The outcome variable `made` is therefore *Yes* when the kick was good and *No* when it was missed or blocked. Looking at the raw data it seems that in the past 11 years 84.6% of fields were made!!
+
+
+## Missing data
+
+```{r missing-table}
+colSums(is.na(fg_raw))
+```
+
+```{r missing-by-roof}
+fg_raw |>
+  group_by(roof) |>
+  summarise(attempts = n(),
+            temp_na = sum(is.na(temp)),
+            wind_na = sum(is.na(wind)))
+```
+
+Four variables have missing values. Temperature and wind are each missing for 4,411 attempts (34.5%), the text `weather` description for 273 (2.1%), and the playing surface for 185 (1.4%).
+
+The second table shows that the temperature and wind data is **not missing at random**. It is missing for almost every kick in a stadium with a roof: 1,723 of the 1,727 closed-roof kicks and all 1,948 dome kicks. That makes sense, because there is no outdoor weather inside a closed stadium, so the data source does not record any.  
+
+Time to mutate the data adding outcomes whether a field goal was made results **Yes** and **No** if missed or blocked. Surface split between grass or turf fields. Indoor games are given a neutral temperature of 70F and wind speed of 0 mph which reflects the correct conditions they faced. For the 228 open retractable-roof stadiums and the 512 fully outdoor kicks with missing numbers, I pulled the temperature and wind from text `weather` column when it had them for thos stadiums from other data.(for example, "Temp: 54° F, Wind: SW 8 mph"). Also added overtime to the quarters into one level (as if it was just quarter 5).
+
+
+## Cleaning and feature engineering
+
+```{r clean}
+fg <- fg_raw |>
+  mutate(
+    made = factor(if_else(field_goal_result == "made", "Yes", "No"), levels = c("Yes", "No")),
+    surface = if_else(str_trim(str_to_lower(surface)) == "grass", "grass", "turf"),
+
+    
+    indoor = roof %in% c("dome", "closed"),
+    
+    temp_txt = as.numeric(str_match(weather, "Temp: (-?\\d+)")[, 2]),
+    wind_txt = as.numeric(str_match(weather, "Wind: [A-Za-z]*\\s*(\\d+)")[, 2]),
+    wind_txt = if_else(str_detect(weather, regex("Wind: calm", ignore_case = TRUE)), 0, wind_txt),
+    
+    temp = if_else(indoor, 70, coalesce(temp, temp_txt)),
+    wind = if_else(indoor, 0, coalesce(wind, wind_txt)),
+
+
+    qtr = factor(if_else(qtr >= 5, "OT", as.character(qtr)),
+                 levels = c("1", "2", "3", "4", "OT")),
+
+    roof = factor(roof),
+    surface = factor(surface),
+    season_type = factor(season_type)
+  )
+```
+
+### Kicker skill: previous-season accuracy
+
+Kicker identity matters, but a name column with  about 100 levels is not useful to a model and can't
+predict for new kickers. Instead, each kick gets the kicker's make rate from the **previous**
+season (so no information from the current kick leaks in). Kickers with few or no attempts the
+year before (rookies, injured kickers) are pulled toward the league average using a simple
+shrinkage: it adds 10 "league-average" kicks to their record. A rookie with 0 attempts gets
+exactly the league average.
+
+```{r kicker-prior}
+
+kicker_season <- fg |>
+  group_by(kicker_player_id, season) |>
+  summarise(prev_att = n(), prev_makes = sum(made == "Yes")) |>
+  ungroup() |>
+  mutate(season = season + 1)
+
+
+league_season <- fg |>
+  group_by(season) |>
+  summarise(prev_league_pct = mean(made == "Yes")) |>
+  mutate(season = season + 1)
+
+fg_full <- fg |>
+  left_join(kicker_season, by = c("kicker_player_id", "season")) |>
+  left_join(league_season, by = "season") |>
+  mutate(prev_att = replace_na(prev_att, 0),
+         prev_makes = replace_na(prev_makes, 0),
+         kicker_prev_pct = (prev_makes + 10 * prev_league_pct) / (prev_att + 10))
+```
+
+### Final modeling dataset
+
+```{r final-data}
+fg_model <- fg_full |>
+  filter(season >= 2015) |>
+  select(made, kick_distance, kicker_prev_pct, temp, wind, roof, surface,
+         qtr, game_seconds_remaining, score_differential, season, week, season_type)
+
+dim(fg_model)
+colSums(is.na(fg_model))
+```
+
+The final modeling dataset has **11,764** field goal attempts (observations) from 2015-2025, with the outcome `made` and 12 predictors. After cleaning, only 26 temperatures, 43 wind speeds, and 185 playing surfaces are still missing, less than 2% of the data for each variable. These remaining values will be filled in inside the model recipe using the training data only, so the testing set doesn't influence how they are filled.
+
+
+# Exploratory Data Analysis
+
+Before building any models, I explore the data to see which factors appear to affect whether a field goal is made. I will focus on a few questions: "how much does distance matter?", "do wind and cold make kicking harder?", "do indoor stadiums and grass vs. turf make a difference?", "does a kicker's past accuracy carry over?", and "have kickers changed over the last decade?"
+
+
+```{r eda-setup}
+fg_eda <- fg_model |>
+  mutate(setting = if_else(roof %in% c("dome", "closed"), "Indoor", "Outdoor"),
+         dist_bin = cut(kick_distance, breaks = c(0, 30, 35, 40, 45, 50, 55, Inf),
+                        labels = c("<30", "30-34", "35-39", "40-44", "45-49", "50-54", "55+"),
+                        right = FALSE),
+         dist_group = if_else(kick_distance >= 40, "40+ yards", "Under 40 yards"))
+```
+
+## The outcome: makes vs. misses
+
+```{r outcome-table}
+fg_eda |>
+  count(made) |>
+  mutate(prop = n / sum(n))
+```
+
+```{r outcome-bar}
+ggplot(fg_eda, aes(x = made)) +
+  geom_bar() +
+  labs(title = "Field Goal Outcomes", x = "Made?", y = "Count")
+```
+
+Of the 11,764 attempts, **84.6%** were made and **15.6%** were missed or blocked. The imbalance of many more makes versus misses affects how the models are built and judged. A "model" that always predicted *Yes* would already be about **84.6%** accurate while learning nothing, so accuracy alone is a misleading measure. I will use ROC AUC instead, which measures how well a model ranks made kicks above missed ones. Since misses are relatively rare, I will also stratify the training/testing split and the cross-validation folds on the outcome, so every subset has about the same share of misses.
+
+
+## Kick distance
+
+```{r distance-hist}
+ggplot(fg_eda, aes(x = kick_distance, fill = made)) +
+  geom_histogram(binwidth = 2) +
+  labs(title = "Kick Distance by Outcome", x = "Kick distance (yards)", y = "Count")
+```
+
+```{r rate-by-distance}
+dist_rate <- fg_eda |>
+  group_by(dist_bin) |>
+  summarise(attempts = n(), make_rate = mean(made == "Yes"))
+dist_rate
+
+ggplot(dist_rate, aes(x = dist_bin, y = make_rate)) +
+  geom_col() +
+  labs(title = "Make Rate by Distance", x = "Kick distance (yards)", y = "Make rate")
+```
+
+The histogram shows that most attempts fall between about **30-50** yards, and that misses make up a larger share of each bar as kicks get longer. This makes sense, as the kicks get longer, the majority of misses increases. The make-rate table and plot show this more clearly. Kicks under 30 yards are made about **97%** of the time, and the rate stays high through the mid 30s. It then falls steadily: **82%** for 40-44 yards, **74%** for 45-49, and only **56%** from 55 yards or more. The drop gets steeper at each grouping of 5 yards. Distance is expected to be the most important predictor in every model.
+
+
+## Weather
+
+Weather only applies to outdoor kicks, so indoor games are left out of these plots. Kicks are split
+into short (under 40 yards) and long (40+), since wind should matter more on longer kicks.
+
+```{r rate-by-wind}
+fg_eda |>
+  filter(setting == "Outdoor") |>
+  mutate(wind_bin = cut(wind, breaks = c(-Inf, 4, 9, 14, 19, Inf),
+                        labels = c("0-4", "5-9", "10-14", "15-19", "20+"))) |>
+  filter(!is.na(wind_bin)) |>
+  group_by(wind_bin, dist_group) |>
+  summarise(attempts = n(), make_rate = mean(made == "Yes")) |>
+  ggplot(aes(x = wind_bin, y = make_rate, fill = dist_group)) +
+  geom_col(position = "dodge") +
+  labs(title = "Make Rate by Wind Speed (Outdoor Kicks)",
+       x = "Wind speed (mph)", y = "Make rate", fill = "Distance")
+```
+
+```{r rate-by-temp}
+fg_eda |>
+  filter(setting == "Outdoor") |>
+  mutate(temp_bin = cut(temp, breaks = c(-Inf, 32, 50, 70, Inf),
+                        labels = c("Below 32", "32-49", "50-69", "70+"), right = FALSE)) |>
+  filter(!is.na(temp_bin)) |>
+  group_by(temp_bin, dist_group) |>
+  summarise(attempts = n(), make_rate = mean(made == "Yes")) |>
+  ggplot(aes(x = temp_bin, y = make_rate, fill = dist_group)) +
+  geom_col(position = "dodge") +
+  labs(title = "Make Rate by Temperature (Outdoor Kicks)",
+       x = "Temperature (F)", y = "Make rate", fill = "Distance")
+```
+
+For short kicks, the make rate stays fairly steady **94%** as the wind increases. For kicks of 40+ yards, it drops from **75%** in calm conditions to only **72%** with winds of 20+ mph. Temperature shows a similar pattern: long kicks in freezing weather are made **73%** of the time, compared with **71%** in warm weather. While short kicks, the percentage made increases from **93%** to about **98%** which would make sense since its harder to kick in colder weather but doesn't match with the longer kicks. This might be since the colder games would be during the end of the regular season/playoffs so the kicks are more important and kicked by better kickers.
+
+## Indoor vs. outdoor and playing surface
+
+```{r indoor-bar}
+fg_eda |>
+  group_by(dist_bin, setting) |>
+  summarise(make_rate = mean(made == "Yes")) |>
+  ggplot(aes(x = dist_bin, y = make_rate, fill = setting)) +
+  geom_col(position = "dodge") +
+  labs(title = "Make Rate by Distance: Indoor vs. Outdoor",
+       x = "Kick distance (yards)", y = "Make rate", fill = NULL)
+```
+
+```{r roof-surface-table}
+fg_eda |>
+  group_by(roof, surface) |>
+  summarise(attempts = n(),
+            make_rate = mean(made == "Yes"),
+            avg_distance = mean(kick_distance))
+```
+
+The bar chart shows that indoor kicks have a higher make probability than outdoor kicks at every distance. The gap is small for short kicks and widens for long ones. For 50-54 yard kicks, the make rate is about **74%** indoors vs. **71%** outdoors.
+
+The roof and surface table shows the same thing, but it also shows why raw make rates can be misleading. Dome kicks have a make rate of **93%** at an average distance of **38** yards, while outdoor grass kicks are made **84%** of the time at an average of **38** yards. If indoor kicks are longer on average then Indoor kickers are attempting longer kicks and still making more of them, so the indoor advantage is even bigger than the raw rates suggest. A model that considers distance and conditions together is needed to separate these effects.
+
+
+## Kicker skill
+
+```{r kicker-skill}
+fg_eda |>
+  mutate(kicker_group = ntile(kicker_prev_pct, 5)) |>
+  group_by(kicker_group) |>
+  summarise(attempts = n(), make_rate = mean(made == "Yes")) |>
+  ggplot(aes(x = factor(kicker_group), y = make_rate)) +
+  geom_col() +
+  labs(title = "Make Rate by Kicker's Previous-Season Accuracy",
+       x = "Previous-season accuracy group (1 = lowest, 5 = highest)", y = "Make rate")
+```
+
+Kickers in the least accurate group last season (group 1) make **80%** of their kicks this season, compared with **81.5%** for the most accurate group (group 5). The relationship is weak, which suggests that a kicker's past accuracy only slightly predicts future performance. The difference is weak probably because last season's percentage doesn't account for how long each kicker's attempts were, and because rookies and kickers with few attempts were set close to the league average.
+
+
+## Trends over time
+
+```{r season-trend}
+season_stats <- fg_eda |>
+  group_by(season) |>
+  summarise(make_rate = mean(made == "Yes"),
+            avg_distance = mean(kick_distance),
+            share_50_plus = mean(kick_distance >= 50))
+season_stats
+
+ggplot(season_stats, aes(x = season, y = avg_distance)) +
+  geom_line() +
+  geom_point() +
+  labs(title = "Average Field Goal Distance by Season", x = "Season", y = "Average distance (yards)")
+```
+
+Over the 2015-2025 seasons, the average attempt got **much longer, rising from about 38.125 to 40.5 yards**, and the share of attempts from 50+ yards **rose from 15.7% to 24.6%]**. Even so, the overall make rate stayed about the same due to kickers being asked to make harder kicks but for good reason since they are all continually getting better. For that reason, `season` stays in the model as a predictor.
+
+
+## Game situation
+
+```{r quarter-table}
+fg_eda |>
+  group_by(qtr) |>
+  summarise(attempts = n(),
+            make_rate = mean(made == "Yes"),
+            avg_distance = mean(kick_distance))
+```
+
+Make rates by quarter range from **85.9%** in the first quarter to **79.8%** in OT. **Overtime** has the **lowest** rate, but those kicks also have an average distance of **38.5** yards compared with **37.9-39** yards in other quarters. That means at least part of the difference comes from longer kicks rather than pressure. Any effect of the game situation on its own looks small, but the models will show whether it adds anything once distance is accounted for.
+
+
+## Correlation between numeric variables
+
+```{r corrplot}
+cor_matrix <- fg_eda |>
+  mutate(made_num = as.numeric(made == "Yes")) |>
+  select(where(is.numeric)) |>
+  cor(use = "pairwise.complete.obs")
+
+corrplot(cor_matrix, method = "number", type = "lower")
+```
+
+As expected, kick distance has the strongest correlation with making the kick **r = -0.33** which means longer kicks are less likely to be made. Lots of predictors seem to have quite weak positive/negative correlations between each other such as Kicker previous accuracy and week or game_second_remaining and week/season being practically unrelated. This is normal for a yes/no outcome where most kicks are made. It doesn't mean those variables are useless, since some, like wind, mainly matter on long kicks, and a simple correlation can't show that. Among the predictors themselves, temperature and week are negatively correlated at **r = -0.49**, since weather gets colder later in the season.
+
+## EDA takeaways
+
+Distance is by far the strongest single factor in whether a field goal is made, and the make rate drops sharply past about **50** yards. Weather matters mostly for long kicks, and indoor kickers have an advantage that grows with distance. A kicker's past accuracy and the improvement of kickers over time also appear to matter, while the game situation seems to matter only a little once distance is considered. Because these factors overlap, the next step is to fit models that weigh all of them at the same time.
+
+
+# Data Splitting and Cross-Validation
+
+## Training and testing split
+
+To judge how well a model will work on kicks it has never seen, the data is split into two parts
+before any model is fit. The **training set** (80% of the attempts) is used to build and tune the
+models. The **testing set** (the other 20%) is set aside and used only once, at the very end, to
+measure how well the final model performs. This is to avoid "data leakage". If the testing data were used during model building, the
+reported performance would be too optimistic, because the model would have already "seen" those kicks.
+
+The split is **stratified** on the outcome `made`. Misses make up only a small share of attempts, so a
+purely random split could, by chance, put noticeably more or fewer misses in one set. Stratifying keeps
+the proportion of makes and misses about the same in both sets, so the testing set is a fair
+representation of the full data.
+
+```{r split}
+set.seed(1311)
+fg_split <- initial_split(fg_model, prop = 0.8, strata = made)
+fg_train <- training(fg_split)
+fg_test <- testing(fg_split)
+
+nrow(fg_train)
+nrow(fg_test)
+nrow(fg_train) / nrow(fg_model)
+
+mean(fg_train$made == "Yes")
+mean(fg_test$made == "Yes")
+```
+
+The training set has **9410** attempts and the testing set has **2354**. The make
+rate is almost identical in both **84.68%** for training vs.
+**84.66%** for testing, which confirms the stratification worked.
+
+## Cross-validation
+
+Many of the models have **hyperparameters**: settings chosen before fitting, such as how many trees a
+random forest uses or how strongly elastic net shrinks its coefficients. To choose these settings
+without touching the testing set, I use **k-fold cross-validation** with k = 5. The training set is
+randomly divided into 5 equal groups or "folds". Each model is fit 5 times and each time, 4 folds are used
+for fitting and the remaining fold is used to measure performance. The 5 results are then averaged.
+Every training observation gets used for evaluation exactly once, and averaging over 5 fits gives a
+more stable estimate of performance than a single train/validation split would. The folds are also
+stratified on `made`, for the same reason as the initial split.
+
+```{r folds}
+fg_folds <- vfold_cv(fg_train, v = 5, strata = made)
+```
+
+## Model recipe
+
+A **recipe** is the list of data preparation steps applied before a model is fit. The same recipe is
+used for every model so they are all compared on equal terms. The recipe is estimated using only the
+training data, so no information from the
+held-out data leaks into the preparation. My recipe will complete the following steps:
+
+**Firstly:** I make the recipe set `made` to be predicted from all 12 predictors which are: kick distance, kicker
+previous-season accuracy, temperature, wind, roof, surface, quarter, seconds remaining in the
+game, score differential, season, week, and season type (regular season or playoffs). Using `recipe(made ~ ., data = fg_train)`
+
+**Secondly:** I made sure to fill in the missing temperatures and wind speeds with the training set-median using `step_impute_median`. Also made sure to fill in missing surfaces with the most common surface using `step_impute_mode`. The most common is natural grass.
+
+**Thirdly:** I must turn all of the categorical predictors like (roof, surface, quarter, season type) into 0/1 dummy variables using `step_dummy(all_nominal_predictors()).
+
+**Fourth:** It is important to set up interactions between the predictors that the model should capture. I deemed earlier that the interactions between wind, temp, and playing indoors mattered mostly on long kicks. So I set up an interaction step for this by using `step_interact(~ kick_distance:wind + kick_distance:temp + kick_distance:starts_with("roof_"))`.
+
+**Fifth and finally:** Looking at all numeric predictors, I made sure to standardize every predictors along a mean of 0 and standard deviation of 1. This is needed for elastic net which we will get to in a bit. 
+
+
+I chose **not** to upsample the minority class (misses). Upsampling can help a classifier find more
+misses, but it distorts the predicted probabilities, making every kick look riskier than it really
+is. Since the goal of this project is accurate make *probabilities*, the models are trained on the
+real class balance, and ROC AUC is used to compare them because it is not affected by imbalance.
+
+```{r recipe}
+fg_recipe <- recipe(made ~ ., data = fg_train) |>
+  step_impute_median(temp, wind) |>
+  step_impute_mode(surface) |>
+  step_dummy(all_nominal_predictors()) |>
+  step_interact(~ kick_distance:wind + kick_distance:temp +
+                  kick_distance:starts_with("roof_")) |>
+  step_zv(all_predictors()) |>
+  step_normalize(all_numeric_predictors())
+```
+
+To check that the recipe works, it is applied to the training set below. 
+
+```{r recipe-check}
+fg_baked <- prep(fg_recipe) |> bake(new_data = NULL)
+dim(fg_baked)
+sum(is.na(fg_baked))
+```
+
+Now we have a successful recipe for this project!
+
+# Model Building
+
+I fit five types of classification models, ranging from simple and easy to interpret to flexible
+and complex:
+
+**1. Logistic Regression:** models the log-odds of a make as a linear combination of the
+   predictors. It has no hyperparameters, so it serves as a baseline.
+   
+**2. Elastic Net Logistic Regression:**logistic regression with a penalty that shrinks the
+   coefficients toward zero to reduce overfitting. `penalty` controls how strong the shrinkage is,
+   and `mixture` controls the type: 0 is ridge regression (shrinks all coefficients), 1 is lasso
+   (can shrink some all the way to zero, removing those predictors), and values in between combine both.
+   
+**3. Pruned Decision Tree:** splits the kicks into groups with a series of yes/no questions (e.g.
+   "is the kick longer than 48 yards?"). A large tree is grown and then pruned back. `cost_complexity`
+   controls how much pruning happens: larger values give a smaller, simpler tree.
+
+**4. Random Forest:** grows many decision trees on bootstrapped samples of the data and averages their
+   predictions. Each split only considers a random subset of `mtry` predictors, which makes the trees
+   different from one another and improves the average. I tune `mtry`, the number of trees (`trees`),
+   and the minimum number of kicks a group needs before it can be split again (`min_n`).
+   
+**5. Gradient Boosted Trees:** builds small trees one after another, where each new tree tries to
+   correct the errors of the ones before it. I tune the number of trees, the `learn_rate` (how much
+   each tree contributes; smaller values learn more slowly but more carefully), and `tree_depth` (how
+   complex each tree can be).
+
+Every model is evaluated with 5-fold cross-validation on the training set. The main metric is
+**ROC AUC** (area under the ROC curve). It measures how well a model ranks made kicks above missed
+kicks: 0.5 is no better than random guessing and 1.0 is perfect. 
+
+## Model specifications and workflows
+
+```{r model-specs}
+log_spec <- logistic_reg() |>
+  set_engine("glm") |>
+  set_mode("classification")
+
+en_spec <- logistic_reg(penalty = tune(), mixture = tune()) |>
+  set_engine("glmnet") |>
+  set_mode("classification")
+
+tree_spec <- decision_tree(cost_complexity = tune()) |>
+  set_engine("rpart") |>
+  set_mode("classification")
+
+rf_spec <- rand_forest(mtry = tune(), trees = tune(), min_n = tune()) |>
+  set_engine("ranger", importance = "impurity") |>
+  set_mode("classification")
+
+bt_spec <- boost_tree(trees = tune(), learn_rate = tune(), tree_depth = tune()) |>
+  set_engine("xgboost") |>
+  set_mode("classification")
+
+log_wf  <- workflow() |> add_model(log_spec)  |> add_recipe(fg_recipe)
+en_wf   <- workflow() |> add_model(en_spec)   |> add_recipe(fg_recipe)
+tree_wf <- workflow() |> add_model(tree_spec) |> add_recipe(fg_recipe)
+rf_wf   <- workflow() |> add_model(rf_spec)   |> add_recipe(fg_recipe)
+bt_wf   <- workflow() |> add_model(bt_spec)   |> add_recipe(fg_recipe)
+```
+
+## Tuning grids
+
+```{r grids}
+en_grid <- grid_regular(penalty(range = c(-5, 0)),
+                        mixture(range = c(0, 1)),
+                        levels = 10)
+
+tree_grid <- grid_regular(cost_complexity(range = c(-5, -1)), levels = 10)
+
+rf_grid <- grid_regular(mtry(range = c(1, 12)),
+                        trees(range = c(200, 800)),
+                        min_n(range = c(10, 40)),
+                        levels = c(mtry = 5, trees = 3, min_n = 3))
+
+bt_grid <- grid_regular(trees(range = c(100, 1000)),
+                        learn_rate(range = c(-3, -0.5)),
+                        tree_depth(range = c(2, 6)),
+                        levels = c(trees = 4, learn_rate = 5, tree_depth = 3))
+
+nrow(en_grid)
+nrow(tree_grid)
+nrow(rf_grid)
+nrow(bt_grid)
+```
+
+The hyperparameter ranges were chosen to cover everything from very simple to very flexible
+versions of each model. After the recipe there are 22 predictor columns, so
+`mtry` ranges from 1 up to about half of them. Penalty, cost complexity, and learning rate are
+searched on a log scale because their useful values span several orders of magnitude.
+
+## Tuning with cross-validation
+
+Fitting every combination on every fold takes a while, especially the random forest. The tuning
+was run once and the results were saved to a folder called "models", so they are loaded from there when
+the report is knit. This chunk is only run once `(eval = FALSE skips it when knitting)`.
+
+```{r tune, eval = FALSE}
+log_res <- fit_resamples(log_wf, resamples = fg_folds)
+en_tune <- tune_grid(en_wf, resamples = fg_folds, grid = en_grid)
+tree_tune <- tune_grid(tree_wf, resamples = fg_folds, grid = tree_grid)
+rf_tune <- tune_grid(rf_wf, resamples = fg_folds, grid = rf_grid)
+bt_tune <- tune_grid(bt_wf, resamples = fg_folds, grid = bt_grid)
+
+dir.create("models")
+write_rds(log_res, "models/log_res.rds")
+write_rds(en_tune, "models/en_tune.rds")
+write_rds(tree_tune, "models/tree_tune.rds")
+write_rds(rf_tune, "models/rf_tune.rds")
+write_rds(bt_tune, "models/bt_tune.rds")
+```
+
+```{r load-tuning}
+log_res <- read_rds("models/log_res.rds")
+en_tune <- read_rds("models/en_tune.rds")
+tree_tune <- read_rds("models/tree_tune.rds")
+rf_tune <- read_rds("models/rf_tune.rds")
+bt_tune <- read_rds("models/bt_tune.rds")
+```
+
+## Tuning results
+
+### Logistic regression
+
+```{r log-results}
+collect_metrics(log_res)
+```
+
+The baseline logistic regression has a cross-validated ROC AUC of 0.77. The tuned models below
+need to beat this to justify their extra complexity.
+
+### Elastic net
+
+```{r en-results}
+autoplot(en_tune, metric = "roc_auc")
+
+collect_metrics(en_tune) |>
+  filter(.metric == "roc_auc") |>
+  arrange(desc(mean))
+```
+
+ROC AUC stays **flat** for small penalties and then **drops off sharply** once the penalty gets
+larger than about **0.222**. At that point the shrinkage is strong enough to remove useful
+predictors, and the drop happens  for higher mixture values (closer to lasso). The best
+combination (penalty = 0.0017, mixture = 1) uses very little
+shrinkage, so it performs about the same as the plain logistic regression. 
+
+### Pruned decision tree
+
+```{r tree-results}
+autoplot(tree_tune, metric = "roc_auc")
+
+collect_metrics(tree_tune) |>
+  filter(.metric == "roc_auc") |>
+  arrange(desc(mean))
+```
+
+```{r tree-plot}
+tree_final_fit <- finalize_workflow(tree_wf, select_best(tree_tune, metric = "roc_auc")) |>
+  fit(data = fg_train)
+
+tree_final_fit |>
+  extract_fit_engine() |>
+  rpart.plot(roundint = FALSE, extra = 104)   # 104 = show probability of each class + % of kicks
+```
+The decision tree does best with a cost-complexity of about
+0.0046. Too little pruning lets
+the tree memorize noise in the training folds, and too much pruning leaves only one or two
+splits. The plot of the best tree shows that its first split is on **kick distance**, at
+about **0.26** standardized units. The standardized unit of 0.26 comes out to about 41.5 yards which makes sense for a first split. This matches the EDA: distance is the most important factor.
+
+The second split using kicks longer than 41.5 yards then takes into account if the kick is outdoors and since its asking if its under 1.4, it's asking if its not a long outdoor kick. 
+
+Although if the kick is less than 41.5 yards it is a 94% make including 57% of the training data (first leaf/terminal node). Each box shows the predicted class, the make probability, and the share of training kicks that end up there. A single tree gives only a few distinct probabilities, which limits its ROC AUC.
+
+### Random forest
+
+```{r rf-results}
+autoplot(rf_tune, metric = "roc_auc")
+
+collect_metrics(rf_tune) |>
+  filter(.metric == "roc_auc") |>
+  arrange(desc(mean))
+```
+
+The random forest performs best with `mtry` = 3, `trees` = 800 , and `min_n` = 40. **Smaller** values of `mtry` work better. **Larger** `min_n` helps, since it stops trees from splitting into tiny groups that fit noise.
+The number of trees makes little difference beyond 200, because the averaged prediction
+has already stabilized.
+
+### Boosted trees
+
+```{r bt-results}
+autoplot(bt_tune, metric = "roc_auc")
+
+collect_metrics(bt_tune) |>
+  filter(.metric == "roc_auc") |>
+  arrange(desc(mean))
+```
+
+The best boosted tree uses 400 trees, a learning rate of 0.018, and a tree depth of 2. With the smallest learning rate, the model
+learns too slowly to reach good performance even with 1,000 trees. With the largest, it
+overfits quickly as trees are added. Shallow trees perform about as well as deep ones, which suggests the relationships in the data are fairly simple and involve
+interactions. Overall looking at the learning rates, a middle rate at about 0.01 works best for my data. 
+
+## Comparing the models
+
+```{r compare}
+get_acc <- function(tune_res, best) {
+  collect_metrics(tune_res) |>
+    filter(.metric == "accuracy", .config == best$.config) |>
+    pull(mean)
+}
+
+log_best <- collect_metrics(log_res) |> filter(.metric == "roc_auc")
+en_best_auc <- show_best(en_tune, metric = "roc_auc", n = 1)
+tree_best_auc <- show_best(tree_tune, metric = "roc_auc", n = 1)
+rf_best_auc <- show_best(rf_tune, metric = "roc_auc", n = 1)
+bt_best_auc <- show_best(bt_tune, metric = "roc_auc", n = 1)
+
+model_comparison <- tibble(
+  model = c("Logistic regression", "Elastic net", "Pruned tree", "Random forest", "Boosted trees"),
+  roc_auc = c(log_best$mean, en_best_auc$mean, tree_best_auc$mean, rf_best_auc$mean, bt_best_auc$mean),
+  std_err = c(log_best$std_err, en_best_auc$std_err, tree_best_auc$std_err,
+              rf_best_auc$std_err, bt_best_auc$std_err),
+  accuracy = c(get_acc(log_res,  log_best),
+               get_acc(en_tune,  en_best_auc),
+               get_acc(tree_tune, tree_best_auc),
+               get_acc(rf_tune,  rf_best_auc),
+               get_acc(bt_tune,  bt_best_auc))
+) |>
+  arrange(desc(roc_auc))
+
+model_comparison
+```
+
+```{r compare-plot}
+ggplot(model_comparison, aes(x = model, y = roc_auc)) +
+  geom_point() +
+  geom_errorbar(aes(ymin = roc_auc - std_err, ymax = roc_auc + std_err), width = 0.2) +
+  labs(title = "Cross-Validated ROC AUC by Model", x = "Model", y = "ROC AUC")
+```
+
+The best model in cross-validation is **Elastic Net**, with a mean ROC AUC
+of 0.771, followed by **Logistic Regression**
+(0.770). The top four models are separated by less than
+0.01 in ROC AUC, about the size of their standard errors, so their performance is practically the same.
+Since the simplest models (elastic net and logistic regression) do as well as the random
+forest and boosted trees, the relationship between the predictors and the chance of a make is close
+to linear on the log-odds scale once the distance interactions are included. The pruned tree comes
+last with a mean of 0.72, which is  expected. A single tree can only give a
+handful of distinct probabilities.
+
+Accuracy shows why accuracy alone is a poor guide here, every model is about 85%
+accurate which is almost exactly the share of kicks that are made. In other words, at the default 50% cutoff
+the models predict a make for nearly every kick, and accuracy can't tell them apart. ROC AUC and the
+Brier score separate the models much better. ROC AUCs around 0.77 are reasonable for this problem. Even under
+perfect conditions, a kick is never a sure thing, so a lot of the variation in makes and misses is
+simply not predictable from the data available.
+
+# Model Selection and Performance
+
+## Final models
+
+Based on cross-validation, I carry forward the the best model: **Elastic Net**
+and **Boosted Trees**, the best tree-based model. Using one model from each family shows
+whether the flexible model gains anything over the linear one on new data. Each is finalized with its
+best hyperparameters, refit on the **entire** training set, and then evaluated exactly once on the
+testing set, which no model has seen until now.
+
+```{r final-fits}
+en_best <- select_best(en_tune, metric = "roc_auc")
+bt_best <- select_best(bt_tune, metric = "roc_auc")
+
+en_final <- finalize_workflow(en_wf, en_best) |> fit(data = fg_train)
+bt_final <- finalize_workflow(bt_wf, bt_best) |> fit(data = fg_train)
+
+en_test <- augment(en_final, new_data = fg_test)
+bt_test <- augment(bt_final, new_data = fg_test)
+```
+
+## Testing set performance
+
+```{r test-metrics}
+roc_auc(en_test, truth = made, .pred_Yes)
+roc_auc(bt_test, truth = made, .pred_Yes)
+
+
+accuracy(en_test, truth = made, estimate = .pred_class)
+accuracy(bt_test, truth = made, estimate = .pred_class)
+```
+
+On the testing set, **Elastic Net** has a ROC AUC of
+0.745 and **Boosted Trees** has 0.746. Both are about
+0.025 lower than in cross-validation, a small drop like this is normal since the hyperparameters were chosen because they scored best on the
+training folds, so cross-validation is a little optimistic. The testing set is also only
+2354 kicks, with about 361 misses, so its AUC has a fair
+amount of random variation. Both models dropped by almost exactly the same amount, so the more
+flexible boosted trees did not overfit any more than elastic net did. For comparison, simply
+predicting a make every time would be 84.7% accurate on
+the testing set.
+
+On the testing set, the two models are essentially tied while boosted trees is ahead by only 0.001 in
+ROC AUC, after trailing by 0.0025 in cross-validation. Since neither is meaningfully better, I choose **Elastic Net** as
+the final model. It performs just as well, it was the best model in cross-validation, and it is
+much easier to interpret, because each predictor has a single coefficient showing the direction
+and size of its effect.
+
+## ROC curves
+
+```{r roc-curves}
+roc_curve(en_test, truth = made, .pred_Yes) |>
+  autoplot() +
+  labs(title = "Elastic Net ROC Curve")
+
+roc_curve(bt_test, truth = made, .pred_Yes) |>
+  autoplot() +
+  labs(title = "Boosted Trees ROC Curve")
+```
+
+An ROC curve shows the trade-off at every possible cutoff between catching made kicks
+along "sensitivity" and falsely predicting makes for kicks that were missed along "1 - specificity". A useless
+model follows the diagonal line, and a perfect one hugs the top-left corner. Both curves sit well
+above the diagonal and **look very similar**, matching their nearly identical ROC AUCs. Looks like both models are just right in the middle of useless and perfect.
+
+## Confusion matrix
+
+```{r conf-mat}
+conf_mat(en_test, truth = made, estimate = .pred_class) |>
+  autoplot(type = "heatmap")
+```
+
+With the default rule of predicting a make whenever the probability is above 50%, the model predicts
+*Yes* for almost every kick and correctly flags only **16** of the **361** misses. This is
+expected and isn't a flaw, most kicks really are more likely than not to go in, even many of the
+ones that end up missing. Teams in the NFL are typically not kicking field goals they expect to miss (except extreme scenarios), rather there are just some that are much harder than others. The model's value is in its **probabilities**, not in the yes/no labels.
+It can tell a 95% kick from a 60% kick, which is exactly what a coach deciding whether to kick
+needs to know.
+
+## Are the probabilities accurate? 
+
+A model is **well-calibrated** if its probabilities can be taken at face value. Of all kicks it gives
+a 70% chance, about 70% should actually be made. To check this, the testing kicks are sorted into 10
+equal-sized groups by predicted probability, and each group's average prediction is compared with its
+actual make rate.
+
+```{r calibration}
+en_cal <- en_test |>
+  mutate(bin = ntile(.pred_Yes, 10)) |>
+  group_by(bin) |>
+  summarise(predicted = mean(.pred_Yes), observed = mean(made == "Yes")) |>
+  mutate(model = "Elastic net")
+
+bt_cal <- bt_test |>
+  mutate(bin = ntile(.pred_Yes, 10)) |>
+  group_by(bin) |>
+  summarise(predicted = mean(.pred_Yes), observed = mean(made == "Yes")) |>
+  mutate(model = "Boosted trees")
+
+ggplot(bind_rows(en_cal, bt_cal), aes(x = predicted, y = observed, color = model)) +
+  geom_abline(linetype = "dashed") +
+  geom_point() +
+  geom_line() +
+  labs(title = "Calibration on the Testing Set",
+       x = "Average predicted make probability", y = "Actual make rate")
+```
+
+Both models points fall close to the dashed line across the whole range, so their probabilities
+are reliable. The largest gaps are only about 5 percentage points. For the hardest group of kicks,
+the elastic net predicts an average make probability of about 57%, and those kicks were actually made about 62% of the
+time, so it is slightly too pessimistic about the longest kicks. In the 80-85% range it is slightly
+too optimistic with an avergae predicted make at about 83%, when the actual make rate is about 78%. The boosted trees line is a bit more jagged,
+with one group predicted near 79% that was made about 84% of the time. From about 85% upward, where most
+kicks are, both models are almost exactly on the line. This confirms that not upsampling the misses was
+the right choice for this goal. Also confirms that the easier kicks are much easier to predict. 
+
+## What drives the predictions?
+
+```{r en-coefs}
+en_coefs <- tidy(en_final) |>
+  filter(term != "(Intercept)") |>
+  arrange(desc(abs(estimate)))
+head(en_coefs, 15)
+
+ggplot(head(en_coefs, 15), aes(x = estimate, y = term)) +
+  geom_col() +
+  labs(title = "Elastic Net: Largest Coefficients", x = "Coefficient", y = NULL)
+```
+
+Because all predictors were standardized, the elastic net coefficients can be compared directly. **Kick distance** has by far the largest effect has you can see in the plot, and it is
+negative which makes sense since longer kicks are less likely to be made. I was surprised to see how far in the lead it was but definitely was the obvious choice. I see the **Season** has the largest positive effect which tells us that has time progresses, kickers get more accurate. I'm surprised to see **Score diff** but I suppose it works since teams that are behin dby a lot would mostly be trying for touchdowns. I would expect the Boosted Trees Coefficients to be almost exactly the same. 
+
+## Using the model: what are the odds?
+
+To show how the final model could be used, I predict the make probability for some realistic
+situations. All of them are 4th-quarter kicks with 2 minutes left in a tied regular-season game in
+2025, by a kicker with average accuracy the previous season. Only the distance and conditions change.
+
+```{r scenarios}
+scenarios <- tibble(
+  scenario = c("Short kick in a dome", "40 yards, mild day outdoors", "50 yards in a dome",
+               "50 yards, calm day outdoors", "50 yards, freezing and windy", "58 yards in a dome"),
+  kick_distance = c(25, 40, 50, 50, 50, 58),
+  roof = factor(c("dome", "outdoors", "dome", "outdoors", "outdoors", "dome"),
+                levels = levels(fg_train$roof)),
+  surface = factor(c("turf", "grass", "turf", "grass", "grass", "turf"),
+                   levels = levels(fg_train$surface)),
+  temp = c(70, 65, 70, 65, 25, 70),
+  wind = c(0, 5, 0, 3, 20, 0),
+  kicker_prev_pct = median(fg_train$kicker_prev_pct),
+  qtr = factor("4", levels = levels(fg_train$qtr)),
+  game_seconds_remaining = 120,
+  score_differential = 0,
+  season = 2025,
+  week = 10,
+  season_type = factor("REG", levels = levels(fg_train$season_type))
+)
+
+predict(en_final, new_data = scenarios, type = "prob") |>
+  bind_cols(scenarios |> select(scenario, kick_distance, temp, wind))
+```
+
+```{r prob-curves}
+curve_data <- tibble(
+  kick_distance = rep(20:65, 3),
+  condition = rep(c("Dome", "Outdoors, 65 F, calm", "Outdoors, 25 F, 20 mph wind"), each = 46),
+  roof = factor(rep(c("dome", "outdoors", "outdoors"), each = 46), levels = levels(fg_train$roof)),
+  surface = factor(rep(c("turf", "grass", "grass"), each = 46), levels = levels(fg_train$surface)),
+  temp = rep(c(70, 65, 25), each = 46),
+  wind = rep(c(0, 3, 20), each = 46),
+  kicker_prev_pct = median(fg_train$kicker_prev_pct),
+  qtr = factor("4", levels = levels(fg_train$qtr)),
+  game_seconds_remaining = 120,
+  score_differential = 0,
+  season = 2025,
+  week = 10,
+  season_type = factor("REG", levels = levels(fg_train$season_type))
+)
+
+curve_data <- bind_cols(curve_data, predict(en_final, new_data = curve_data, type = "prob"))
+
+ggplot(curve_data, aes(x = kick_distance, y = .pred_Yes, color = condition)) +
+  geom_line() +
+  labs(title = "Predicted Make Probability by Distance",
+       x = "Kick distance (yards)", y = "Predicted make probability", color = NULL)
+```
+
+The model puts a 25-yard kick in a dome at 98%, nearly automatic, and a 40-yard kick on a mild
+day outdoors at 89%. Distance has by far the biggest effect as we learned earlier and now showing. Moving the same dome kick from 25 to 58
+yards drops the probability from 98% to 58%. Conditions matter less, but they are not negligible. At
+50 yards, a kick is 76% in a dome, 74% on a calm day outdoors, and 67% in freezing, 20 mph wind. The
+dome barely beats a calm outdoor day, so most of the "indoor advantage" comes from avoiding bad
+weather, not from the roof itself. Cold and wind together cost about 7 percentage points on a 50-yard
+kick. A coach could use numbers like these to decide whether a long field goal
+is worth more than punting or going for it on fourth down, taking in all of the current conditions during the game and of course distance. 
+
+# Conclusion
+
+The goal of my project was to create a model that would predict whether or not an NFL field goal attempt would result in a make or miss. Most importantly to produce an accurate probability of a make for any kick situation a team could be facing. Using the 11,764 field goal attempts form the 2015-2025 seasons, I fit 5 different models using 5-fold cross-validation. Logistic regression, Elastic net, Single pruned decision tree, Random forest, and Gradient boosted trees.
+
+I continued to make workflows, tune, analyze results, and plot the models. After going through this progress for each, I concluded that Elastic net performed the best in cross-validation with (ROC AUC 0.771), just ahead of Logistic regression (0.770). The best tree model ended up being the Boosted tree with (ROC AUC 0.769). On the testing set Elastic net and Boosted trees scored nearly the same (ROC AUC 0.745/0.746). I overall chose Elastic net as the best model because it scores evenly with the tree style models and is easier to interperet/simpler than a Boosted tree model. It had a predicted make probability rate that was just a few percentage points away from the actual make rate in most conditions. I was surprised to see this result, I expected the forest/tree models to win by finding interactions between distance and weather on their own but kick distance had something else to say about that. The weight of kick distance kept relationships fairly simpler which worked for elastic net/linear regression. An ROC AUC around 0.75 is useful but far from perfect, and accuracy was no better than always guessing "made."
+
+
+Unsurprisingly, kick distance was far away the most effective coefficient and for good reason. There are lots of predictors that affect the chances of a kick going in which I cover in this project, but as I discovered they only cover marginal percentage change in make rate. Where as with distance, field goals from 25-yards have about a 98% chance to make it but a kick from 58-yards is close to 50% which is no better than a coin toss. Even under ideal conditions, NFL kickers miss for reasons this data doesn't record, such as a bad snap or hold, a rushed kick, a block, or just an off day. In terms of football, the model says distance is everything. 
+As someone who watches lots of football and is a fan of the Steelers who have currently one of if not the best kicker in the league ( of course not biased at all), had a very shaky start to the season for no apparent reason at all. No crazy weather or surface effects and was kicking field goals ranging from 40-55 which he usually hits comfortably, but was missing them at a very high rate. Now towards a bit past middle of the season he looks right back to form. Just goes to show in terms of sports, NFL, and even human beings in general it’s very hard to make accurate predictions when there are a large number of thing behind the scenes that could be effecting a kickers accuracy. 
+
+There are a few ways I can think of that would improve this project. The kicker skill variable uses only last season's overall make rate, which doesn't account for how long each kicker's attempts were. A distance-adjusted rating, or a model that estimates a separate skill level for each kicker, would likely capture kicker quality much better. Rookies could be given their college accuracy instead of the league average, as I originally planned in my data memo. Other useful predictors would be stadium altitude (the thin air in Denver helps long kicks), precipitation and snow, and wind direction relative to the kick rather than just speed. And lastly, as I said what inspired this project in the beginning, the make probabailites could be combined with models for punting and fourth-down conversion to build a full fourth-down decision tool. Such as Luke Fields 4th down conversion model. 
+
+Overall, I am happy with how my model turned out and I’m glad I was able to find ways that I could potentially make this a more interactive/ accurate model for future use in the NFL. 
+
+
+## Codebook
+
+A summary of the variables used in modeling is below.
+
+```{r codebook}
+codebook <- tibble::tribble(
+  ~Variable,                 ~Type,         ~Description,
+  "made",                    "Factor",      "OUTCOME: Yes = field goal made, No = missed or blocked",
+  "kick_distance",           "Numeric",     "Distance of the attempt (yards)",
+  "season",                  "Numeric",     "NFL season (2015-2025)",
+  "week",                    "Numeric",     "Week of the season",
+  "qtr",                     "Numeric",     "Quarter of the game (5 = overtime)",
+  "game_seconds_remaining",  "Numeric",     "Seconds left in the game",
+  "score_differential",      "Numeric",     "Kicking team score minus opponent score",
+  "roof",                    "Categorical", "Roof type: outdoors, dome, closed, open",
+  "surface",                 "Categorical", "Playing surface (grass, fieldturf, etc.)",
+  "temp",                    "Numeric",     "Game temperature (°F); indoor games set to a neutral value",
+  "wind",                    "Numeric",     "Wind speed (mph); indoor games set to a neutral value",
+  "kicker_prev_pct",         "Numeric",     "Kicker's make % in the previous season"
+)
+
+knitr::kable(codebook, caption = "Codebook of variables used in modeling")
+```
+
+
+
+
