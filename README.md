@@ -84,4 +84,5 @@ The goal is mainly **predictive**: well-calibrated make probabilities for any ki
 - Data from the [nflverse](https://nflverse.nflverse.com/) project (`nflreadr`, `nflfastR`)
 - PSTAT 131, UC Santa Barbara
 
+To view the full PDF, go to "Predicting NFL Field Goal Success.pdf"
 
