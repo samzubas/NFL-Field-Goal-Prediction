@@ -71,29 +71,7 @@ The goal is mainly **predictive**: well-calibrated make probabilities for any ki
 
 **Key findings:**
 - **Kick distance** is by far the strongest predictor: make probability falls steeply beyond ~45 yards.
-- _[Add: effect of wind / cold weather / outdoor vs. dome]_
-- _[Add: any surprises, e.g., surface type mattering less than expected]_
 
-## Repository Structure
-
-```
-├── README.md
-├── PSTAT131_FinalProject.Rmd      # Full analysis (code + write-up)
-├── PSTAT131_FinalProject.html     # Knitted report
-├── data/                          # Processed field goal data (optional)
-└── figures/                       # EDA and model plots (optional)
-```
-
-## How to Run
-
-1. Install R (≥ 4.3) and RStudio.
-2. Install the required packages:
-   ```r
-   install.packages(c("tidyverse", "tidymodels", "nflreadr", "nflfastR",
-                      "corrplot", "knitr", "MASS", "glmnet", "ranger",
-                      "xgboost", "kknn", "discrim", "vip"))
-   ```
-3. Open `PSTAT131_FinalProject.Rmd` and click **Knit**. Data is downloaded automatically through `nflreadr`, so no manual download is needed.
 
 ## Future Work
 
